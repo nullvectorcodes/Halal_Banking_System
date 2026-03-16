@@ -1,0 +1,1066 @@
+'use client';
+
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import {
+  createChart, IChartApi, ISeriesApi, SeriesMarker,
+  IPriceLine, ColorType, Time,
+} from 'lightweight-charts';
+import { OHLCV } from '@/utils/types';
+import { fetchData } from '@/services/data-service';
+import { detectFVG } from '@/utils/fvg';
+import { calculateSupportResistance } from '@/utils/support-resistance';
+import { detectSupplyDemand } from '@/utils/supply-demand';
+import { calculateTrendlines } from '@/utils/trendlines';
+import { calculateRSI, calculateMACD, calculateStochRSI, calculateATR } from '@/utils/indicators';
+import { detectOrderBlocks } from '@/utils/order-blocks';
+import { calculateEMA, calculateVWAP, calculateBollingerBands } from '@/utils/overlays';
+import { convertToHeikinAshi } from '@/utils/heikin-ashi';
+import { detectLiquiditySweeps } from '@/utils/liquidity-sweeps';
+import { calculateFibonacci } from '@/utils/fibonacci';
+import { detectCHoCHBOS } from '@/utils/choch-bos';
+import { DrawingTool, Drawing, DrawingPoint } from '@/utils/drawing-types';
+import { ChartType } from '@/app/page';
+
+interface ChartWidgetProps {
+  symbol: string;
+  activeOverlays: Record<string, boolean>;
+  timeframe: string;
+  chartType: ChartType;
+  drawingTool: DrawingTool;
+}
+
+const EMA_COLORS = ['#F59E0B', '#3B82F6', '#A78BFA'];
+
+const FIB_COLORS: Record<number, string> = {
+  0: '#52525B', 0.236: '#6366F1', 0.382: '#818CF8', 0.5: '#A78BFA',
+  0.618: '#F59E0B', 0.786: '#FB923C', 1: '#52525B',
+  1.272: '#10B981', 1.618: '#34D399', 2.618: '#6EE7B7',
+};
+
+const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
+
+function computeOscillatorLayout(activeOverlays: Record<string, boolean>) {
+  const oscIds = ['rsi', 'macd', 'stochrsi', 'atr'];
+  const activeOscs = oscIds.filter(id => activeOverlays[id]);
+  const count = activeOscs.length;
+
+  if (count === 0) {
+    return { mainBottom: 0.15, panels: {} as Record<string, { top: number; bottom: number }> };
+  }
+
+  const totalBottom = Math.min(0.12 + count * 0.08, 0.45);
+  const panelHeight = totalBottom / count;
+  const gap = 0.005;
+
+  const panels: Record<string, { top: number; bottom: number }> = {};
+  activeOscs.forEach((id, idx) => {
+    panels[id] = {
+      top: 1 - totalBottom + idx * panelHeight + gap,
+      bottom: (count - 1 - idx) * panelHeight + gap,
+    };
+  });
+
+  return { mainBottom: totalBottom, panels };
+}
+
+/** Check if pixel point is near a drawing for eraser/drag hit-testing */
+function isNearDrawing(
+  drawing: Drawing,
+  px: number, py: number,
+  toPixel: (pt: DrawingPoint) => { x: number; y: number },
+  threshold = 12,
+): boolean {
+  if (drawing.tool === 'pen') {
+    for (let i = 1; i < drawing.points.length; i++) {
+      const a = toPixel(drawing.points[i - 1]);
+      const b = toPixel(drawing.points[i]);
+      if (distToSegment(px, py, a.x, a.y, b.x, b.y) < threshold) return true;
+    }
+  } else if (drawing.tool === 'line') {
+    if (drawing.points.length < 2) return false;
+    const a = toPixel(drawing.points[0]);
+    const b = toPixel(drawing.points[1]);
+    return distToSegment(px, py, a.x, a.y, b.x, b.y) < threshold;
+  } else if (drawing.tool === 'hline') {
+    if (drawing.points.length < 1) return false;
+    const pt = toPixel(drawing.points[0]);
+    return Math.abs(py - pt.y) < threshold;
+  } else if (drawing.tool === 'rect' || drawing.tool === 'fib-manual') {
+    if (drawing.points.length < 2) return false;
+    const p1 = toPixel(drawing.points[0]);
+    const p2 = toPixel(drawing.points[1]);
+    const minX = Math.min(p1.x, p2.x) - threshold;
+    const maxX = Math.max(p1.x, p2.x) + threshold;
+    const minY = Math.min(p1.y, p2.y) - threshold;
+    const maxY = Math.max(p1.y, p2.y) + threshold;
+    return px >= minX && px <= maxX && py >= minY && py <= maxY;
+  }
+  return false;
+}
+
+function distToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+  let t = ((px - x1) * dx + (py - y1) * dy) / lenSq;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+export default function ChartWidget({
+  symbol, activeOverlays, timeframe, chartType, drawingTool,
+}: ChartWidgetProps) {
+  const chartContainerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [rawData, setRawData] = useState<OHLCV[]>([]);
+  const [data, setData] = useState<OHLCV[]>([]);
+
+  // Overlay cleanup refs
+  const srLinesRef = useRef<IPriceLine[]>([]);
+  const sdLinesRef = useRef<IPriceLine[]>([]);
+  const obLinesRef = useRef<IPriceLine[]>([]);
+  const fibLinesRef = useRef<IPriceLine[]>([]);
+  const trendSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
+  const emaSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
+  const vwapSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const bbSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
+  const rsiSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const stochRsiSeriesRef = useRef<{ k: ISeriesApi<'Line'>; d: ISeriesApi<'Line'> } | null>(null);
+  const atrSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const macdSeriesRef = useRef<{
+    histogram: ISeriesApi<'Histogram'>;
+    macdLine: ISeriesApi<'Line'>;
+    signalLine: ISeriesApi<'Line'>;
+  } | null>(null);
+  const chochSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
+
+  // Drawing state
+  const drawingsRef = useRef<Drawing[]>([]);
+  const activeDrawingRef = useRef<Drawing | null>(null);
+  const isDrawingRef = useRef(false);
+  const drawingToolRef = useRef<DrawingTool>(drawingTool);
+  drawingToolRef.current = drawingTool;
+
+  // Drag state for moving existing drawings
+  const draggingRef = useRef<{ drawingId: string; startPx: DrawingPoint; offsetPoints: DrawingPoint[] } | null>(null);
+
+  const [priceInfo, setPriceInfo] = useState<{
+    price: number; change: number; changePercent: number;
+    high: number; low: number; volume: number;
+  } | null>(null);
+
+  const oscLayout = useMemo(() => computeOscillatorLayout(activeOverlays), [activeOverlays]);
+
+  useEffect(() => {
+    if (rawData.length === 0) return;
+    setData(chartType === 'heikin-ashi' ? convertToHeikinAshi(rawData) : rawData);
+  }, [rawData, chartType]);
+
+  useEffect(() => {
+    if (rawData.length < 2) return;
+    const latest = rawData[rawData.length - 1];
+    const prev = rawData[rawData.length - 2];
+    const change = latest.close - prev.close;
+    const recentSlice = rawData.slice(-24);
+    setPriceInfo({
+      price: latest.close, change,
+      changePercent: (change / prev.close) * 100,
+      high: Math.max(...recentSlice.map(d => d.high)),
+      low: Math.min(...recentSlice.map(d => d.low)),
+      volume: latest.volume,
+    });
+  }, [rawData]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    fetchData(symbol, timeframe).then(ohlcv => {
+      if (active) { setRawData(ohlcv); setLoading(false); }
+    }).catch(err => {
+      if (active) { setError(err.message); setLoading(false); }
+    });
+    return () => { active = false; };
+  }, [symbol, timeframe]);
+
+  // Initialize chart
+  useEffect(() => {
+    if (!chartContainerRef.current || data.length === 0) return;
+
+    const chart = createChart(chartContainerRef.current, {
+      layout: {
+        background: { type: ColorType.Solid, color: 'transparent' },
+        textColor: '#71717A',
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: '#18181B' },
+        horzLines: { color: '#18181B' },
+      },
+      crosshair: {
+        mode: 0,
+        vertLine: { width: 1, color: '#3F3F46', style: 3, labelBackgroundColor: '#27272A' },
+        horzLine: { width: 1, color: '#3F3F46', style: 3, labelBackgroundColor: '#27272A' },
+      },
+      timeScale: {
+        borderColor: '#1C1C1E',
+        timeVisible: true,
+        secondsVisible: false,
+      },
+      rightPriceScale: {
+        borderColor: '#1C1C1E',
+        autoScale: true,
+        scaleMargins: { top: 0.05, bottom: oscLayout.mainBottom },
+      },
+      autoSize: true,
+    });
+    chartRef.current = chart;
+
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: '#10B981', downColor: '#EF4444',
+      borderVisible: false,
+      wickUpColor: '#10B981', wickDownColor: '#EF4444',
+    });
+    candleSeries.setData(data.map(d => ({ ...d, time: d.time as Time })));
+    candleSeriesRef.current = candleSeries;
+
+    const volumeSeries = chart.addHistogramSeries({
+      color: '#27272A', priceFormat: { type: 'volume' }, priceScaleId: 'vol',
+    });
+    volumeSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.85, bottom: 0 },
+    });
+    volumeSeries.setData(data.map(d => ({
+      time: d.time as Time, value: d.volume,
+      color: d.close >= d.open ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.12)',
+    })));
+
+    chart.timeScale().fitContent();
+
+    const handleVisibleRangeChange = () => renderDrawings();
+    chart.timeScale().subscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
+
+    return () => {
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
+      chart.remove();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+      srLinesRef.current = [];
+      sdLinesRef.current = [];
+      obLinesRef.current = [];
+      fibLinesRef.current = [];
+      trendSeriesRef.current = [];
+      emaSeriesRef.current = [];
+      vwapSeriesRef.current = null;
+      bbSeriesRef.current = [];
+      rsiSeriesRef.current = null;
+      stochRsiSeriesRef.current = null;
+      atrSeriesRef.current = null;
+      macdSeriesRef.current = null;
+      chochSeriesRef.current = [];
+    };
+  }, [data, oscLayout.mainBottom]);
+
+  const removePriceLines = (lines: IPriceLine[], series: ISeriesApi<'Candlestick'>) => {
+    lines.forEach(l => { try { series.removePriceLine(l); } catch {} });
+  };
+  const removeSeriesList = (list: ISeriesApi<any>[], chart: IChartApi) => {
+    list.forEach(s => { try { chart.removeSeries(s); } catch {} });
+  };
+
+  // Overlay toggles
+  useEffect(() => {
+    if (!chartRef.current || !candleSeriesRef.current || data.length === 0) return;
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const analysisData = rawData.length > 0 ? rawData : data;
+
+    chart.priceScale('right').applyOptions({
+      scaleMargins: { top: 0.05, bottom: oscLayout.mainBottom },
+    });
+
+    // === MARKERS (FVG + Liquidity Sweeps) ===
+    let allMarkers: SeriesMarker<Time>[] = [];
+
+    if (activeOverlays?.fvg) {
+      const fvgs = detectFVG(analysisData);
+      allMarkers.push(...fvgs.filter(f => !f.mitigated).map(f => ({
+        time: f.time as Time,
+        position: (f.type === 'bullish' ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
+        color: f.type === 'bullish' ? '#34D39980' : '#FB718580',
+        shape: (f.type === 'bullish' ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
+        text: 'FVG',
+        size: 1,
+      })));
+    }
+
+    if (activeOverlays?.liq) {
+      const sweeps = detectLiquiditySweeps(analysisData);
+      allMarkers.push(...sweeps.map(s => ({
+        time: s.time as Time,
+        position: (s.type === 'buy-side' ? 'aboveBar' : 'belowBar') as 'aboveBar' | 'belowBar',
+        color: s.type === 'buy-side' ? '#F472B6' : '#22D3EE',
+        shape: (s.type === 'buy-side' ? 'arrowDown' : 'arrowUp') as 'arrowDown' | 'arrowUp',
+        text: 'Sweep',
+        size: 1,
+      })));
+    }
+
+    allMarkers.sort((a, b) => {
+      const ta = typeof a.time === 'number' ? a.time : 0;
+      const tb = typeof b.time === 'number' ? b.time : 0;
+      return ta - tb;
+    });
+    series.setMarkers(allMarkers);
+
+    // === SUPPORT & RESISTANCE ===
+    // Distinct styling: Support = blue solid, Resistance = orange solid
+    removePriceLines(srLinesRef.current, series);
+    srLinesRef.current = [];
+    if (activeOverlays?.sr) {
+      const levels = calculateSupportResistance(analysisData);
+      levels.slice(0, 6).forEach(l => {
+        const isSupport = l.type === 'support';
+        srLinesRef.current.push(series.createPriceLine({
+          price: l.price,
+          color: isSupport ? '#3B82F6' : '#F97316',
+          lineWidth: 2,
+          lineStyle: 0, // solid
+          axisLabelVisible: true,
+          title: isSupport ? `S (${l.touches})` : `R (${l.touches})`,
+        }));
+      });
+    }
+
+    // === SUPPLY & DEMAND ===
+    // Distinct styling: Supply = magenta dotted, Demand = cyan dotted
+    removePriceLines(sdLinesRef.current, series);
+    sdLinesRef.current = [];
+    if (activeOverlays?.sd) {
+      const zones = detectSupplyDemand(analysisData).slice(-4);
+      zones.forEach(z => {
+        const isSupply = z.type === 'supply';
+        const color = isSupply ? '#E879F9' : '#22D3EE';
+        sdLinesRef.current.push(series.createPriceLine({
+          price: z.top, color: color + '70', lineWidth: 1, lineStyle: 3,
+          axisLabelVisible: false,
+          title: isSupply ? 'Supply' : '',
+        }));
+        sdLinesRef.current.push(series.createPriceLine({
+          price: z.bottom, color: color + '70', lineWidth: 1, lineStyle: 3,
+          axisLabelVisible: false,
+          title: isSupply ? '' : 'Demand',
+        }));
+      });
+    }
+
+    // === ORDER BLOCKS ===
+    removePriceLines(obLinesRef.current, series);
+    obLinesRef.current = [];
+    if (activeOverlays?.ob) {
+      const blocks = detectOrderBlocks(analysisData).slice(-4);
+      blocks.forEach(ob => {
+        const color = ob.type === 'bullish' ? '#22D3EE40' : '#F472B640';
+        obLinesRef.current.push(series.createPriceLine({
+          price: ob.top, color, lineWidth: 1, lineStyle: 3,
+          axisLabelVisible: false,
+          title: ob.type === 'bullish' ? 'BullOB' : '',
+        }));
+        obLinesRef.current.push(series.createPriceLine({
+          price: ob.bottom, color, lineWidth: 1, lineStyle: 3,
+          axisLabelVisible: false,
+          title: ob.type === 'bearish' ? 'BearOB' : '',
+        }));
+      });
+    }
+
+    // === FIBONACCI ===
+    removePriceLines(fibLinesRef.current, series);
+    fibLinesRef.current = [];
+    if (activeOverlays?.fib) {
+      const fib = calculateFibonacci(analysisData);
+      if (fib) {
+        const keyLevels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
+        fib.levels
+          .filter(l => keyLevels.includes(l.level))
+          .forEach(level => {
+            const color = FIB_COLORS[level.level] || '#71717A';
+            const isGolden = level.level === 0.618 || level.level === 0.5;
+            fibLinesRef.current.push(series.createPriceLine({
+              price: level.price, color,
+              lineWidth: isGolden ? 2 : 1,
+              lineStyle: level.level === 0 || level.level === 1 ? 0 : 2,
+              axisLabelVisible: isGolden,
+              title: level.label,
+            }));
+          });
+      }
+    }
+
+    // === TRENDLINES ===
+    removeSeriesList(trendSeriesRef.current, chart);
+    trendSeriesRef.current = [];
+    if (activeOverlays?.trend) {
+      calculateTrendlines(analysisData).forEach(line => {
+        const ts = chart.addLineSeries({
+          color: line.type === 'uptrend' ? '#10B98180' : '#EF444480',
+          lineWidth: 2, lineStyle: 0, crosshairMarkerVisible: false,
+          lastValueVisible: false, priceLineVisible: false,
+        });
+        ts.setData([
+          { time: line.time1 as Time, value: line.price1 },
+          { time: line.time2 as Time, value: line.price2 },
+        ]);
+        trendSeriesRef.current.push(ts);
+      });
+    }
+
+    // === EMA ===
+    removeSeriesList(emaSeriesRef.current, chart);
+    emaSeriesRef.current = [];
+    if (activeOverlays?.ema) {
+      calculateEMA(analysisData, [20, 50, 200]).forEach((result, idx) => {
+        if (result.data.length === 0) return;
+        const es = chart.addLineSeries({
+          color: EMA_COLORS[idx] + '99', lineWidth: 1,
+          crosshairMarkerVisible: false,
+          lastValueVisible: false, priceLineVisible: false,
+          title: `EMA${result.period}`,
+        });
+        es.setData(result.data.map(d => ({ time: d.time as Time, value: d.value })));
+        emaSeriesRef.current.push(es);
+      });
+    }
+
+    // === VWAP ===
+    if (vwapSeriesRef.current) {
+      try { chart.removeSeries(vwapSeriesRef.current); } catch {}
+      vwapSeriesRef.current = null;
+    }
+    if (activeOverlays?.vwap) {
+      const vwapData = calculateVWAP(analysisData);
+      if (vwapData.length > 0) {
+        const vs = chart.addLineSeries({
+          color: '#E879F9AA', lineWidth: 2, lineStyle: 0,
+          crosshairMarkerVisible: false,
+          lastValueVisible: true, priceLineVisible: false,
+          title: 'VWAP',
+        });
+        vs.setData(vwapData.map(d => ({ time: d.time as Time, value: d.value })));
+        vwapSeriesRef.current = vs;
+      }
+    }
+
+    // === BOLLINGER BANDS ===
+    removeSeriesList(bbSeriesRef.current, chart);
+    bbSeriesRef.current = [];
+    if (activeOverlays?.bb) {
+      const bb = calculateBollingerBands(analysisData);
+      const bbOpts = {
+        lineWidth: 1 as const, crosshairMarkerVisible: false,
+        lastValueVisible: false, priceLineVisible: false,
+      };
+      const bbU = chart.addLineSeries({ ...bbOpts, color: 'rgba(96,165,250,0.35)' });
+      bbU.setData(bb.upper.map(d => ({ time: d.time as Time, value: d.value })));
+      const bbM = chart.addLineSeries({ ...bbOpts, color: 'rgba(96,165,250,0.2)', lineStyle: 2, title: 'BB' });
+      bbM.setData(bb.middle.map(d => ({ time: d.time as Time, value: d.value })));
+      const bbL = chart.addLineSeries({ ...bbOpts, color: 'rgba(96,165,250,0.35)' });
+      bbL.setData(bb.lower.map(d => ({ time: d.time as Time, value: d.value })));
+      bbSeriesRef.current.push(bbU, bbM, bbL);
+    }
+
+    // === CHoCH / BOS ===
+    removeSeriesList(chochSeriesRef.current, chart);
+    chochSeriesRef.current = [];
+    if (activeOverlays?.choch) {
+      const breaks = detectCHoCHBOS(analysisData);
+      breaks.forEach(b => {
+        const isChoch = b.type === 'choch';
+        const isBullish = b.direction === 'bullish';
+        const color = isChoch
+          ? (isBullish ? '#22D3EE' : '#F472B6')   // CHoCH: cyan/pink
+          : (isBullish ? '#10B981' : '#EF4444');    // BOS: green/red
+
+        // Draw a horizontal line from the swing point to the break candle
+        const ls = chart.addLineSeries({
+          color,
+          lineWidth: isChoch ? 2 : 1,
+          lineStyle: isChoch ? 0 : 2, // CHoCH solid, BOS dashed
+          crosshairMarkerVisible: false,
+          lastValueVisible: false,
+          priceLineVisible: false,
+          title: isChoch
+            ? `CHoCH ${isBullish ? '↑' : '↓'}`
+            : `BOS ${isBullish ? '↑' : '↓'}`,
+        });
+        ls.setData([
+          { time: b.swingTime as Time, value: b.price },
+          { time: b.time as Time, value: b.price },
+        ]);
+        chochSeriesRef.current.push(ls);
+      });
+    }
+
+    // === OSCILLATOR PANELS ===
+
+    // --- RSI ---
+    if (activeOverlays?.rsi && !rsiSeriesRef.current && oscLayout.panels['rsi']) {
+      const p = oscLayout.panels['rsi'];
+      const rs = chart.addLineSeries({
+        color: '#818CF8', lineWidth: 1, priceScaleId: 'rsi', title: 'RSI',
+        lastValueVisible: true, priceLineVisible: false,
+      });
+      rs.priceScale().applyOptions({ scaleMargins: { top: p.top, bottom: p.bottom } });
+      rs.setData(calculateRSI(analysisData) as any);
+      rs.createPriceLine({ price: 70, color: '#3F3F4640', lineWidth: 1, lineStyle: 2 });
+      rs.createPriceLine({ price: 30, color: '#3F3F4640', lineWidth: 1, lineStyle: 2 });
+      rsiSeriesRef.current = rs;
+    } else if (!activeOverlays?.rsi && rsiSeriesRef.current) {
+      try { chart.removeSeries(rsiSeriesRef.current); } catch {}
+      rsiSeriesRef.current = null;
+    }
+
+    // --- StochRSI ---
+    if (activeOverlays?.stochrsi && !stochRsiSeriesRef.current && oscLayout.panels['stochrsi']) {
+      const p = oscLayout.panels['stochrsi'];
+      const stochData = calculateStochRSI(analysisData);
+      if (stochData.k.length > 0) {
+        const kL = chart.addLineSeries({
+          color: '#3B82F6', lineWidth: 1, priceScaleId: 'stochrsi', title: 'StochK',
+          lastValueVisible: true, priceLineVisible: false,
+        });
+        kL.priceScale().applyOptions({ scaleMargins: { top: p.top, bottom: p.bottom } });
+        kL.setData(stochData.k.map(d => ({ time: d.time as Time, value: d.value })));
+        kL.createPriceLine({ price: 80, color: '#3F3F4640', lineWidth: 1, lineStyle: 2 });
+        kL.createPriceLine({ price: 20, color: '#3F3F4640', lineWidth: 1, lineStyle: 2 });
+
+        const dL = chart.addLineSeries({
+          color: '#F59E0B', lineWidth: 1, priceScaleId: 'stochrsi',
+          lastValueVisible: false, priceLineVisible: false,
+        });
+        dL.setData(stochData.d.map(d => ({ time: d.time as Time, value: d.value })));
+        stochRsiSeriesRef.current = { k: kL, d: dL };
+      }
+    } else if (!activeOverlays?.stochrsi && stochRsiSeriesRef.current) {
+      try {
+        chart.removeSeries(stochRsiSeriesRef.current.k);
+        chart.removeSeries(stochRsiSeriesRef.current.d);
+      } catch {}
+      stochRsiSeriesRef.current = null;
+    }
+
+    // --- ATR ---
+    if (activeOverlays?.atr && !atrSeriesRef.current && oscLayout.panels['atr']) {
+      const p = oscLayout.panels['atr'];
+      const atrData = calculateATR(analysisData);
+      if (atrData.length > 0) {
+        const as = chart.addLineSeries({
+          color: '#F97316', lineWidth: 1, priceScaleId: 'atr', title: 'ATR',
+          lastValueVisible: true, priceLineVisible: false,
+        });
+        as.priceScale().applyOptions({ scaleMargins: { top: p.top, bottom: p.bottom } });
+        as.setData(atrData.map(d => ({ time: d.time as Time, value: d.value })));
+        atrSeriesRef.current = as;
+      }
+    } else if (!activeOverlays?.atr && atrSeriesRef.current) {
+      try { chart.removeSeries(atrSeriesRef.current); } catch {}
+      atrSeriesRef.current = null;
+    }
+
+    // --- MACD ---
+    if (activeOverlays?.macd && !macdSeriesRef.current && oscLayout.panels['macd']) {
+      const p = oscLayout.panels['macd'];
+      const macdData = calculateMACD(analysisData);
+      const hist = chart.addHistogramSeries({
+        priceScaleId: 'macd',
+        lastValueVisible: false, priceLineVisible: false,
+      });
+      hist.priceScale().applyOptions({ scaleMargins: { top: p.top, bottom: p.bottom } });
+      hist.setData(macdData.map((d: any) => ({
+        time: d.time as Time, value: d.histogram,
+        color: d.histogram > 0 ? 'rgba(16,185,129,0.3)' : 'rgba(239,68,68,0.3)',
+      })));
+      const ml = chart.addLineSeries({
+        priceScaleId: 'macd', color: '#3B82F6', lineWidth: 1, title: 'MACD',
+        lastValueVisible: true, priceLineVisible: false,
+      });
+      ml.setData(macdData.map((d: any) => ({ time: d.time as Time, value: d.macd })));
+      const sl = chart.addLineSeries({
+        priceScaleId: 'macd', color: '#F59E0B', lineWidth: 1,
+        lastValueVisible: false, priceLineVisible: false,
+      });
+      sl.setData(macdData.map((d: any) => ({ time: d.time as Time, value: d.signal })));
+      macdSeriesRef.current = { histogram: hist, macdLine: ml, signalLine: sl };
+    } else if (!activeOverlays?.macd && macdSeriesRef.current) {
+      try {
+        chart.removeSeries(macdSeriesRef.current.histogram);
+        chart.removeSeries(macdSeriesRef.current.macdLine);
+        chart.removeSeries(macdSeriesRef.current.signalLine);
+      } catch {}
+      macdSeriesRef.current = null;
+    }
+
+  }, [data, rawData, activeOverlays, oscLayout]);
+
+  // ========== DRAWING ENGINE ==========
+
+  const getChartCoords = useCallback((e: React.MouseEvent): DrawingPoint | null => {
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const container = chartContainerRef.current;
+    if (!chart || !series || !container) return null;
+    const rect = container.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const timeCoord = chart.timeScale().coordinateToTime(x);
+    const priceCoord = series.coordinateToPrice(y);
+    if (timeCoord === null || priceCoord === null) return null;
+    return { time: typeof timeCoord === 'number' ? timeCoord : 0, price: priceCoord };
+  }, []);
+
+  const getPixelCoords = useCallback((e: React.MouseEvent): { x: number; y: number } | null => {
+    const container = chartContainerRef.current;
+    if (!container) return null;
+    const rect = container.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }, []);
+
+  const makeToPixel = useCallback(() => {
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    if (!chart || !series) return null;
+    return (pt: DrawingPoint) => {
+      const x = chart.timeScale().timeToCoordinate(pt.time as Time);
+      const y = series.priceToCoordinate(pt.price);
+      return { x: x ?? -999, y: y ?? -999 };
+    };
+  }, []);
+
+  const renderDrawings = useCallback(() => {
+    const canvas = canvasRef.current;
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const container = chartContainerRef.current;
+    if (!canvas || !chart || !series || !container) return;
+
+    const rect = container.getBoundingClientRect();
+    canvas.width = rect.width * window.devicePixelRatio;
+    canvas.height = rect.height * window.devicePixelRatio;
+    canvas.style.width = `${rect.width}px`;
+    canvas.style.height = `${rect.height}px`;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+
+    const allDrawings = [...drawingsRef.current];
+    if (activeDrawingRef.current) allDrawings.push(activeDrawingRef.current);
+
+    const toPixel = (pt: DrawingPoint) => {
+      const x = chart.timeScale().timeToCoordinate(pt.time as Time);
+      const y = series.priceToCoordinate(pt.price);
+      return { x: x ?? -999, y: y ?? -999 };
+    };
+
+    for (const drawing of allDrawings) {
+      if (drawing.points.length === 0) continue;
+      ctx.strokeStyle = drawing.color;
+      ctx.lineWidth = drawing.lineWidth;
+      ctx.fillStyle = drawing.color;
+      ctx.setLineDash([]);
+
+      if (drawing.tool === 'pen') {
+        if (drawing.points.length < 2) continue;
+        ctx.beginPath();
+        const first = toPixel(drawing.points[0]);
+        ctx.moveTo(first.x, first.y);
+        for (let i = 1; i < drawing.points.length; i++) {
+          const pt = toPixel(drawing.points[i]);
+          ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.stroke();
+      } else if (drawing.tool === 'line') {
+        if (drawing.points.length < 2) continue;
+        const p1 = toPixel(drawing.points[0]);
+        const p2 = toPixel(drawing.points[1]);
+        ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+        // Endpoint dots
+        ctx.beginPath(); ctx.arc(p1.x, p1.y, 4, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(p2.x, p2.y, 4, 0, Math.PI * 2); ctx.fill();
+      } else if (drawing.tool === 'hline') {
+        if (drawing.points.length < 1) continue;
+        const pt = toPixel(drawing.points[0]);
+        ctx.beginPath(); ctx.setLineDash([5, 5]);
+        ctx.moveTo(0, pt.y); ctx.lineTo(rect.width, pt.y); ctx.stroke();
+        ctx.setLineDash([]);
+        // Price label badge
+        ctx.font = '10px monospace';
+        const label = drawing.points[0].price.toFixed(2);
+        const tw = ctx.measureText(label).width;
+        ctx.fillStyle = drawing.color + '30';
+        ctx.fillRect(rect.width - tw - 14, pt.y - 10, tw + 10, 16);
+        ctx.fillStyle = drawing.color;
+        ctx.fillText(label, rect.width - tw - 9, pt.y + 1);
+      } else if (drawing.tool === 'rect') {
+        if (drawing.points.length < 2) continue;
+        const p1 = toPixel(drawing.points[0]);
+        const p2 = toPixel(drawing.points[1]);
+        const x = Math.min(p1.x, p2.x);
+        const y = Math.min(p1.y, p2.y);
+        const w = Math.abs(p2.x - p1.x);
+        const h = Math.abs(p2.y - p1.y);
+        // Fill
+        ctx.globalAlpha = 0.08;
+        ctx.fillRect(x, y, w, h);
+        ctx.globalAlpha = 0.6;
+        ctx.setLineDash([4, 4]);
+        ctx.strokeRect(x, y, w, h);
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+        // Corner handles for dragging
+        ctx.fillStyle = drawing.color;
+        ctx.beginPath(); ctx.arc(p1.x, p1.y, 3, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(p2.x, p2.y, 3, 0, Math.PI * 2); ctx.fill();
+      } else if (drawing.tool === 'fib-manual') {
+        // TradingView-style Fibonacci retracement
+        if (drawing.points.length < 2) continue;
+        const p1 = toPixel(drawing.points[0]);
+        const p2 = toPixel(drawing.points[1]);
+        const price1 = drawing.points[0].price;
+        const price2 = drawing.points[1].price;
+        const priceRange = price2 - price1;
+
+        const leftX = Math.min(p1.x, p2.x) - 20;
+        const rightX = Math.max(p1.x, p2.x, rect.width * 0.6);
+
+        for (const level of FIB_LEVELS) {
+          const levelPrice = price1 + priceRange * (1 - level);
+          const levelY = toPixel({ time: drawing.points[0].time, price: levelPrice }).y;
+          const color = FIB_COLORS[level] || '#71717A';
+          const isGolden = level === 0.618 || level === 0.5;
+
+          // Zone fill between levels
+          if (level > 0) {
+            const prevLevel = FIB_LEVELS[FIB_LEVELS.indexOf(level) - 1];
+            const prevPrice = price1 + priceRange * (1 - prevLevel);
+            const prevY = toPixel({ time: drawing.points[0].time, price: prevPrice }).y;
+            ctx.globalAlpha = 0.04;
+            ctx.fillStyle = color;
+            ctx.fillRect(leftX, Math.min(levelY, prevY), rightX - leftX, Math.abs(levelY - prevY));
+          }
+
+          // Level line
+          ctx.globalAlpha = isGolden ? 0.8 : 0.5;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = isGolden ? 2 : 1;
+          ctx.setLineDash(level === 0 || level === 1 ? [] : [4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(leftX, levelY);
+          ctx.lineTo(rightX, levelY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Label
+          ctx.globalAlpha = 1;
+          ctx.font = isGolden ? 'bold 11px monospace' : '10px monospace';
+          ctx.fillStyle = color;
+          const pctLabel = `${(level * 100).toFixed(1)}%`;
+          const priceLabel = levelPrice.toFixed(2);
+          ctx.fillText(`${pctLabel}  (${priceLabel})`, leftX + 4, levelY - 4);
+        }
+
+        // Anchor points
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = '#F59E0B';
+        ctx.beginPath(); ctx.arc(p1.x, p1.y, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#F59E0B';
+        ctx.beginPath(); ctx.arc(p2.x, p2.y, 5, 0, Math.PI * 2); ctx.fill();
+
+        // Connecting line
+        ctx.strokeStyle = '#F59E0B60';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.lineWidth = drawing.lineWidth;
+      }
+    }
+  }, []);
+
+  useEffect(() => { renderDrawings(); }, [data, renderDrawings]);
+
+  const handleMouseDown = useCallback((e: React.MouseEvent) => {
+    const tool = drawingToolRef.current;
+    const coords = getChartCoords(e);
+    const pixel = getPixelCoords(e);
+    if (!coords || !pixel) return;
+
+    // === ERASER MODE ===
+    if (tool === 'eraser') {
+      const toPixel = makeToPixel();
+      if (!toPixel) return;
+      // Find and remove the nearest drawing
+      for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
+        if (isNearDrawing(drawingsRef.current[i], pixel.x, pixel.y, toPixel)) {
+          drawingsRef.current.splice(i, 1);
+          renderDrawings();
+          return;
+        }
+      }
+      return;
+    }
+
+    // === CURSOR MODE: check for drag ===
+    if (tool === 'none') {
+      const toPixel = makeToPixel();
+      if (!toPixel) return;
+      // Check if clicking near an existing drawing to drag it
+      for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
+        const d = drawingsRef.current[i];
+        if (isNearDrawing(d, pixel.x, pixel.y, toPixel, 15)) {
+          draggingRef.current = {
+            drawingId: d.id,
+            startPx: coords,
+            offsetPoints: d.points.map(p => ({ time: p.time, price: p.price })),
+          };
+          return;
+        }
+      }
+      return;
+    }
+
+    // === DRAWING MODE ===
+    isDrawingRef.current = true;
+    const newDrawing: Drawing = {
+      id: `d_${Date.now()}`, tool, points: [coords],
+      color: tool === 'pen' ? '#F59E0B'
+        : tool === 'hline' ? '#60A5FA'
+        : tool === 'rect' ? '#A78BFA'
+        : tool === 'fib-manual' ? '#F59E0B'
+        : '#10B981',
+      lineWidth: tool === 'pen' ? 2 : 1.5,
+    };
+    if (tool === 'hline') {
+      drawingsRef.current.push(newDrawing);
+      isDrawingRef.current = false;
+      renderDrawings();
+      return;
+    }
+    activeDrawingRef.current = newDrawing;
+    renderDrawings();
+  }, [getChartCoords, getPixelCoords, makeToPixel, renderDrawings]);
+
+  const handleMouseMove = useCallback((e: React.MouseEvent) => {
+    const coords = getChartCoords(e);
+    if (!coords) return;
+
+    // === DRAGGING ===
+    if (draggingRef.current) {
+      const drag = draggingRef.current;
+      const drawing = drawingsRef.current.find(d => d.id === drag.drawingId);
+      if (!drawing) return;
+      const dt = coords.time - drag.startPx.time;
+      const dp = coords.price - drag.startPx.price;
+      for (let i = 0; i < drawing.points.length; i++) {
+        drawing.points[i] = {
+          time: drag.offsetPoints[i].time + dt,
+          price: drag.offsetPoints[i].price + dp,
+        };
+      }
+      renderDrawings();
+      return;
+    }
+
+    // === DRAWING ===
+    if (!isDrawingRef.current || !activeDrawingRef.current) return;
+    const drawing = activeDrawingRef.current;
+    if (drawing.tool === 'pen') {
+      drawing.points.push(coords);
+    } else {
+      if (drawing.points.length === 1) drawing.points.push(coords);
+      else drawing.points[1] = coords;
+    }
+    renderDrawings();
+  }, [getChartCoords, renderDrawings]);
+
+  const handleMouseUp = useCallback(() => {
+    // End drag
+    if (draggingRef.current) {
+      draggingRef.current = null;
+      renderDrawings();
+      return;
+    }
+    // End drawing
+    if (!isDrawingRef.current || !activeDrawingRef.current) return;
+    const drawing = activeDrawingRef.current;
+    if (drawing.points.length >= 2) drawingsRef.current.push(drawing);
+    activeDrawingRef.current = null;
+    isDrawingRef.current = false;
+    renderDrawings();
+  }, [renderDrawings]);
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && drawingToolRef.current !== 'none') {
+        if (drawingsRef.current.length > 0) { drawingsRef.current.pop(); renderDrawings(); }
+      }
+      if (e.key === 'Escape' && activeDrawingRef.current) {
+        activeDrawingRef.current = null;
+        isDrawingRef.current = false;
+        renderDrawings();
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [renderDrawings]);
+
+  const fmt = (n: number) => {
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(2) + 'K';
+    return n.toFixed(2);
+  };
+  const fmtP = (n: number) => {
+    if (n >= 10000) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    if (n >= 1) return n.toFixed(2);
+    return n.toFixed(6);
+  };
+
+  const activeOscCount = ['rsi', 'macd', 'stochrsi', 'atr'].filter(k => activeOverlays[k]).length;
+
+  const toolLabel = drawingTool === 'pen' ? 'Freehand'
+    : drawingTool === 'hline' ? 'H-Line'
+    : drawingTool === 'rect' ? 'Rectangle'
+    : drawingTool === 'fib-manual' ? 'Fibonacci'
+    : drawingTool === 'eraser' ? 'Eraser'
+    : 'Line';
+
+  const canvasInteractive = drawingTool !== 'none';
+  const cursorStyle = drawingTool === 'eraser' ? 'crosshair'
+    : drawingTool !== 'none' ? 'crosshair'
+    : 'default';
+
+  return (
+    <div className="relative w-full h-full bg-zinc-950">
+      {loading && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-zinc-950">
+          <div className="flex flex-col items-center gap-3">
+            <div className="h-8 w-8 rounded-full border-2 border-zinc-800 border-t-emerald-500 animate-spin" />
+            <span className="text-xs text-zinc-500 font-medium">Loading {symbol}...</span>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-zinc-950">
+          <p className="text-sm text-rose-400 bg-rose-500/5 px-4 py-2 rounded-lg border border-rose-500/10">{error}</p>
+        </div>
+      )}
+
+      {priceInfo && !loading && (
+        <div className="absolute top-3 left-3 z-10 pointer-events-none">
+          <div className="flex items-baseline gap-2.5 bg-zinc-950/90 backdrop-blur-sm rounded-lg px-3 py-1.5 border border-zinc-800/30">
+            <span className="font-mono text-sm font-bold text-zinc-300">{symbol}</span>
+            <span className="font-mono text-[11px] text-zinc-600">{timeframe.toUpperCase()}</span>
+            {chartType === 'heikin-ashi' && (
+              <span className="text-[9px] text-amber-400 bg-amber-500/10 px-1 py-0.5 rounded font-medium">HA</span>
+            )}
+            <span className="font-mono text-base font-bold text-zinc-100">{fmtP(priceInfo.price)}</span>
+            <span className={`font-mono text-[11px] font-semibold ${priceInfo.change >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+              {priceInfo.change >= 0 ? '+' : ''}{fmtP(priceInfo.change)}
+              ({priceInfo.changePercent >= 0 ? '+' : ''}{priceInfo.changePercent.toFixed(2)}%)
+            </span>
+          </div>
+          <div className="flex gap-3 mt-1 px-1 text-[10px] text-zinc-600 font-mono">
+            <span>H <span className="text-zinc-500">{fmtP(priceInfo.high)}</span></span>
+            <span>L <span className="text-zinc-500">{fmtP(priceInfo.low)}</span></span>
+            <span>Vol <span className="text-zinc-500">{fmt(priceInfo.volume)}</span></span>
+          </div>
+        </div>
+      )}
+
+      {/* Active overlay legend for S/R and S/D distinction */}
+      {(activeOverlays?.sr || activeOverlays?.sd) && !loading && (
+        <div className="absolute top-3 right-[140px] z-10 pointer-events-none">
+          <div className="flex items-center gap-3 bg-zinc-950/90 backdrop-blur-sm rounded-lg px-3 py-1.5 border border-zinc-800/30">
+            {activeOverlays?.sr && (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <div className="w-5 h-0.5 bg-blue-500 rounded-full" />
+                  <span className="text-[10px] text-blue-400 font-medium">Support</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="w-5 h-0.5 bg-orange-500 rounded-full" />
+                  <span className="text-[10px] text-orange-400 font-medium">Resistance</span>
+                </div>
+              </>
+            )}
+            {activeOverlays?.sd && (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <div className="w-5 h-0.5 border-t border-dashed border-cyan-400" />
+                  <span className="text-[10px] text-cyan-400 font-medium">Demand</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="w-5 h-0.5 border-t border-dashed border-fuchsia-400" />
+                  <span className="text-[10px] text-fuchsia-400 font-medium">Supply</span>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {drawingTool !== 'none' && (
+        <div className="absolute top-3 right-3 z-10 pointer-events-none">
+          <div className={`flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium ${
+            drawingTool === 'eraser'
+              ? 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+              : 'bg-sky-500/10 text-sky-400 border-sky-500/20'
+          }`}>
+            <div className={`h-1.5 w-1.5 rounded-full animate-pulse ${
+              drawingTool === 'eraser' ? 'bg-rose-400' : 'bg-sky-400'
+            }`} />
+            {toolLabel}
+          </div>
+        </div>
+      )}
+
+      {drawingsRef.current.length > 0 && drawingTool !== 'none' && (
+        <div className="absolute bottom-3 right-3 z-10">
+          <button
+            onClick={() => { drawingsRef.current = []; renderDrawings(); }}
+            className="text-[10px] text-zinc-500 bg-zinc-900/80 px-2 py-1 rounded border border-zinc-800/40 hover:text-zinc-300 transition-colors"
+          >
+            Clear ({drawingsRef.current.length})
+          </button>
+        </div>
+      )}
+
+      {activeOscCount > 0 && (
+        <div
+          className="absolute left-0 right-0 border-t border-zinc-700/30 pointer-events-none z-[1]"
+          style={{ bottom: `${oscLayout.mainBottom * 100}%` }}
+        />
+      )}
+
+      <div ref={chartContainerRef} className="absolute inset-0" />
+      <canvas
+        ref={canvasRef}
+        className={`absolute inset-0 ${canvasInteractive ? 'z-[5]' : 'pointer-events-none z-[5]'}`}
+        style={{ cursor: cursorStyle }}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseUp}
+      />
+    </div>
+  );
+}
